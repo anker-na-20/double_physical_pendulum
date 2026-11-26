@@ -1,11 +1,9 @@
 """Обучение PPO на среде Real2SimPendulumEnv (Sim2Real-совместимая).
 
-Паттерн обучения (доказанный на mujoco 4.0.1, sb3 2.9.2):
+Паттерн обучения:
 
-- Этап 1: 1M шагов с terminated_penalty=-100, episode_max_steps=1500
-  (типичный свинг-ап — награда ≈ -137, success 0/10).
-- Этап 2 (fine-tune): 300k шагов на среде с terminate_cart_distance=rail_high
-  (каретка ограничена рельсом; заскок вершины cos(θ) > 0.95).
+- Этап 1: swing-up с безопасным рельсом 1 м.
+- Этап 2: fine-tune с явным пределом позиции и более жёсткой остановкой у края.
 
 Запуск:                              .venv/bin/python train.py
 Проверка после обучения:              .venv/bin/python check_success.py
@@ -19,15 +17,20 @@ from stable_baselines3.common.evaluation import evaluate_policy
 
 from sim2real import Real2SimPendulumEnv
 
-ROUND_1 = 1_000_000   # измеренный этап 1
-ROUND_2 = 300_000     # измеренный этап 2 (fine-tune)
+ROUND_1 = 800_000
+ROUND_2 = 300_000
 
 
 def main():
     log_dir = "./logs/"
     os.makedirs(log_dir, exist_ok=True)
 
-    env = Real2SimPendulumEnv(render_mode=None)
+    env = Real2SimPendulumEnv(
+        render_mode=None,
+        episode_max_steps=3000,
+        terminate_cart_distance=0.45,
+        terminated_penalty=-10000.0,
+    )
     print("Проверка среды на корректность (check_env)...")
     check_env(env)
 
@@ -56,9 +59,26 @@ def main():
         tensorboard_log=os.path.join(log_dir, "tb_logs"),
     )
 
-    # ---------------- Этап 2: fine-tune с рельсом (типичный свинг-ап) ----------------
-    print(f"[Этап 2: fine-tune с рельсом] {ROUND_2} шагов, terminated_penalty=-100...")
-    env_rail = Real2SimPendulumEnv(render_mode=None)  # terminate_cart_distance = rail_high
+    # ---------------- Этап 1: swing-up на полном рельсе ----------------
+    print(f"[Этап 1: swing-up] {ROUND_1} шагов...")
+    try:
+        model.learn(
+            total_timesteps=ROUND_1,
+            callback=make_eval_callback(env),
+            progress_bar=True,
+        )
+    except KeyboardInterrupt:
+        model.save(os.path.join(log_dir, "interrupted_model"))
+        return
+
+    # ---------------- Этап 2: fine-tune с ограничением у края рельса ----------------
+    print(f"[Этап 2: fine-tune с рельсом] {ROUND_2} шагов, terminated_penalty=-10000...")
+    env_rail = Real2SimPendulumEnv(
+        render_mode=None,
+        episode_max_steps=3000,
+        terminate_cart_distance=0.45,
+        terminated_penalty=-10000.0,
+    )
     model.set_env(env_rail)
     try:
         model.learn(total_timesteps=ROUND_2, callback=make_eval_callback(env_rail), progress_bar=True)

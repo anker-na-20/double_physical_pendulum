@@ -34,7 +34,8 @@ class Real2SimPendulumEnv(gym.Env):
                  noise_std=0.005,
                  vel_noise_std=0.05,
                  terminate_cart_distance=None,
-                 terminated_penalty=-100.0):
+                 cart_safe_margin=0.05,
+                 terminated_penalty=-10000.0):
         super().__init__()
         if render_mode not in (None, "human", "rgb_array"):
             raise ValueError(f"Unsupported render_mode: {render_mode}")
@@ -60,7 +61,13 @@ class Real2SimPendulumEnv(gym.Env):
         # Пределы рельса берутся из модели (joint range slider)
         slider_id = self.model.joint("slider").id
         self.rail_low, self.rail_high = (float(x) for x in self.model.jnt_range[slider_id])
-        self.terminate_cart_distance = float(terminate_cart_distance) if terminate_cart_distance else self.rail_high
+        self.cart_safe_margin = float(cart_safe_margin)
+        self.terminate_cart_distance = (
+            float(terminate_cart_distance) if terminate_cart_distance is not None
+            else max(0.0, self.rail_high - self.cart_safe_margin)
+        )
+        if self.terminate_cart_distance >= self.rail_high:
+            self.terminate_cart_distance = max(0.0, self.rail_high - self.cart_safe_margin)
         self.terminated_penalty = terminated_penalty
 
         # --- Пространство состояний (Observation Space) ---
@@ -98,7 +105,10 @@ class Real2SimPendulumEnv(gym.Env):
 
     def step(self, action):
         # 1) Action PWM-квантование (befits real hardware: ESP32 PWM 10 бит)
-        action = np.clip(np.asarray(action, dtype=np.float32).reshape(-1), -1.0, 1.0)
+        action_arr = np.asarray(action, dtype=np.float32).reshape(-1)
+        if action_arr.size != 1 or not np.all(np.isfinite(action_arr)):
+            return self._recover_from_physics_failure()
+        action = np.clip(action_arr, -1.0, 1.0)
         pwm = np.round(action * self.pwm_levels) / self.pwm_levels   # 10-битный ШИМ
 
         # 2) Action Latency: задержка сигнала (чтение датчиков → отправка ШИМ на мотор)
@@ -116,26 +126,49 @@ class Real2SimPendulumEnv(gym.Env):
         mujoco.mj_step(self.model, self.data)
         self._elapsed_steps += 1
 
+        if (
+            not np.all(np.isfinite(self.data.qpos))
+            or not np.all(np.isfinite(self.data.qvel))
+            or not np.all(np.isfinite(self.data.qacc))
+        ):
+            return self._recover_from_physics_failure()
+
         # 5) Считаем наблюдения (с шумом датчиков)
         obs = self._get_obs()
 
         # СТРОГО фиксируем индексы из вектора obs:
         # obs = [cart_pos, sin_theta, cos_theta, cart_vel, theta_dot]
-        cart_pos = obs[0]
-        cos_theta = obs[2]
+        cart_pos = float(self.data.joint("slider").qpos[0])
+        cart_vel = float(self.data.joint("slider").qvel[0])
+        theta = float(self.data.joint("hinge1").qpos[0])
+        theta_dot = float(self.data.joint("hinge1").qvel[0])
+        cos_theta = float(np.cos(theta))
+        sin_theta = float(np.sin(theta))
 
-        # 6) Награда — паттерн swing-up: колено наверху (cos(θ) → +1)
-        r_pose    = 1.0 * cos_theta                    # + когда колено "вверх"
-        # Бонус за прохождение вертикали ("с рывком"): постепенно наращиваем награду
-        # по мере подъёма колена — помогает агенту найти резонанс свинга и совершить рывок наверх.
-        r_swing   = 0.6 if cos_theta > 0.8 else (0.3 if cos_theta > 0.5 else 0.0)
-        r_control = -0.01 * float(np.square(applied)[0])  # дешевка на применённое действие
-        r_bounds  = -0.5 * float(np.square(cart_pos))
+        # Награда за реальное состояние: одновременный прогресс к вершине,
+        # сохранение кинетической энергии при качании и умеренное управление.
+        r_pose = 3.0 * cos_theta
+        r_upright_bonus = 1.5 if cos_theta > 0.95 else (0.5 if cos_theta > 0.8 else 0.0)
+        r_swing = 0.10 * abs(theta_dot) * max(0.0, 1.0 - abs(sin_theta))
+        r_control = -0.02 * float(np.square(applied)[0])
+        r_velocity = -0.02 * float(theta_dot * theta_dot + cart_vel * cart_vel)
+        normalized_cart_pos = cart_pos / self.rail_high
+        r_bounds = -0.5 * float(normalized_cart_pos * normalized_cart_pos)
+        r_edge = -100.0 * float(
+            max(0.0, abs(normalized_cart_pos) - 0.70) ** 2
+        )
+        r_danger = -1000.0 if abs(normalized_cart_pos) >= 0.90 else 0.0
 
-        reward = float(r_pose + r_swing + r_control + r_bounds)
+        reward = float(
+            r_pose + r_upright_bonus + r_swing + r_control
+            + r_velocity + r_bounds + r_edge + r_danger
+        )
 
         # 7) Отказоустойчивость: тележка уехала за пределы рельса или исчерпан эпизод
-        terminated = bool(abs(cart_pos) >= self.terminate_cart_distance)
+        terminated = bool(
+            self.terminate_cart_distance is not None
+            and abs(cart_pos) >= self.terminate_cart_distance
+        )
         truncated  = bool(self._elapsed_steps >= self.episode_max_steps)
         if terminated:
             reward += self.terminated_penalty
@@ -167,6 +200,21 @@ class Real2SimPendulumEnv(gym.Env):
 
         obs = self._get_obs()
         return obs, {}
+
+    def _recover_from_physics_failure(self):
+        """Сбрасывает эпизод после невалидного действия или численного сбоя."""
+        mujoco.mj_resetData(self.model, self.data)
+        self._elapsed_steps = 0
+        self.data.qpos[0] = 0.0
+        self.data.qpos[1] = np.pi
+        self.data.qvel[:] = 0.0
+        self.data.ctrl[0] = 0.0
+        mujoco.mj_forward(self.model, self.data)
+        self.action_buffer = []
+        obs = self._get_obs()
+        return obs, float(self.terminated_penalty), True, False, {
+            "physics_failure": True
+        }
 
     # ------------------------------------------------------------------
     def render(self):
