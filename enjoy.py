@@ -13,7 +13,7 @@ def main():
     obs, info = env.reset()
 
     model_path = None
-    for candidate in ( "./logs/final_model.zip", "./logs/interrupted_model.zip"):
+    for candidate in ("./logs/best_model.zip", "./logs/final_model.zip", "./logs/interrupted_model.zip"):
         if os.path.exists(candidate):
             model_path = candidate
             break

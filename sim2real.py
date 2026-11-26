@@ -35,6 +35,8 @@ class Real2SimPendulumEnv(gym.Env):
                  vel_noise_std=0.05,
                  terminate_cart_distance=None,
                  cart_safe_margin=0.05,
+                 init_pole_position="down",
+                 balance_reward=False,
                  terminated_penalty=-10000.0):
         super().__init__()
         if render_mode not in (None, "human", "rgb_array"):
@@ -81,6 +83,8 @@ class Real2SimPendulumEnv(gym.Env):
         self.episode_max_steps = episode_max_steps  # Отказоустойчивость: трансформ в truncated
         self._elapsed_steps = 0
         self.init_pole_offset = init_pole_offset
+        self.init_pole_position = init_pole_position
+        self.balance_reward = balance_reward
         self.viewer = None
 
     # ------------------------------------------------------------------
@@ -145,24 +149,42 @@ class Real2SimPendulumEnv(gym.Env):
         cos_theta = float(np.cos(theta))
         sin_theta = float(np.sin(theta))
 
-        # Награда за реальное состояние: одновременный прогресс к вершине,
-        # сохранение кинетической энергии при качании и умеренное управление.
-        r_pose = 3.0 * cos_theta
-        r_upright_bonus = 1.5 if cos_theta > 0.95 else (0.5 if cos_theta > 0.8 else 0.0)
-        r_swing = 0.10 * abs(theta_dot) * max(0.0, 1.0 - abs(sin_theta))
-        r_control = -0.02 * float(np.square(applied)[0])
-        r_velocity = -0.02 * float(theta_dot * theta_dot + cart_vel * cart_vel)
         normalized_cart_pos = cart_pos / self.rail_high
-        r_bounds = -0.5 * float(normalized_cart_pos * normalized_cart_pos)
         r_edge = -100.0 * float(
             max(0.0, abs(normalized_cart_pos) - 0.70) ** 2
         )
         r_danger = -1000.0 if abs(normalized_cart_pos) >= 0.90 else 0.0
+        r_control = -0.02 * float(np.square(applied)[0])
 
-        reward = float(
-            r_pose + r_upright_bonus + r_swing + r_control
-            + r_velocity + r_bounds + r_edge + r_danger
-        )
+        if self.balance_reward:
+            angle_error = float(abs(np.arctan2(sin_theta, cos_theta)))
+            r_pose = -10.0 * angle_error * angle_error
+            r_upright_bonus = 8.0 if angle_error < 0.08 else (
+                4.0 if angle_error < 0.20 else 0.0
+            )
+            r_velocity = -0.30 * theta_dot * theta_dot - 0.10 * cart_vel * cart_vel
+            r_bounds = -1.5 * normalized_cart_pos * normalized_cart_pos
+            r_hold = 2.0 if (
+                angle_error < 0.08
+                and abs(theta_dot) < 1.0
+                and abs(cart_vel) < 0.5
+            ) else 0.0
+            reward = float(
+                r_pose + r_upright_bonus + r_hold + r_velocity
+                + r_bounds + r_control + r_edge + r_danger
+            )
+        else:
+            r_pose = 3.0 * cos_theta
+            r_upright_bonus = 1.5 if cos_theta > 0.95 else (
+                0.5 if cos_theta > 0.8 else 0.0
+            )
+            r_swing = 0.10 * abs(theta_dot) * max(0.0, 1.0 - abs(sin_theta))
+            r_velocity = -0.02 * float(theta_dot * theta_dot + cart_vel * cart_vel)
+            r_bounds = -0.5 * float(normalized_cart_pos * normalized_cart_pos)
+            reward = float(
+                r_pose + r_upright_bonus + r_swing + r_control
+                + r_velocity + r_bounds + r_edge + r_danger
+            )
 
         # 7) Отказоустойчивость: тележка уехала за пределы рельса или исчерпан эпизод
         terminated = bool(
@@ -183,10 +205,15 @@ class Real2SimPendulumEnv(gym.Env):
         # Полностью сбрасываем состояние модели и данные
         mujoco.mj_resetData(self.model, self.data)
 
-        # 1. Задаём начальные ПОЗИЦИИ (qpos): тележка по центру, θ = π → колено вниз ("спавн с коленом внизу")
+        # 1. Задаём начальные ПОЗИЦИИ и, для balance-stage, старт около вершины.
         offset = options.get("init_pole_offset", self.init_pole_offset) if options else self.init_pole_offset
-        self.data.qpos[0] = 0.0                                  # Тележка строго по центру рельса
-        self.data.qpos[1] = np.pi + float(self.np_random.uniform(-offset, offset))
+        init_position = options.get("init_pole_position", self.init_pole_position) if options else self.init_pole_position
+        if init_position == "up":
+            self.data.qpos[0] = float(self.np_random.uniform(-0.05, 0.05))
+            self.data.qpos[1] = float(self.np_random.uniform(-offset, offset))
+        else:
+            self.data.qpos[0] = 0.0
+            self.data.qpos[1] = np.pi + float(self.np_random.uniform(-offset, offset))
 
         # 2. ЖЕСТКО ОБНУЛЯЕМ ВСЕ СКОРОСТИ И ИМПУЛЬСЫ (qvel)
         self.data.qvel[:] = 0.0

@@ -11,7 +11,7 @@ from stable_baselines3 import PPO
 from sim2real import Real2SimPendulumEnv
 
 
-def success_rate(model_path="logs/best_model.zip", n=10, total_steps=3000, hold_steps=100):
+def success_rate(model_path="logs/best_model.zip", n=10, total_steps=3000, hold_steps=500):
     model = PPO.load(model_path)
     env = Real2SimPendulumEnv(render_mode=None)
     ok = 0

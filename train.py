@@ -19,6 +19,7 @@ from sim2real import Real2SimPendulumEnv
 
 ROUND_1 = 800_000
 ROUND_2 = 300_000
+ROUND_3 = 1_000_000
 
 
 def main():
@@ -82,6 +83,28 @@ def main():
     model.set_env(env_rail)
     try:
         model.learn(total_timesteps=ROUND_2, callback=make_eval_callback(env_rail), progress_bar=True)
+    except KeyboardInterrupt:
+        model.save(os.path.join(log_dir, "interrupted_model"))
+        return
+
+    # ---------------- Этап 3: удержание колена наверху ----------------
+    print(f"[Этап 3: balance] {ROUND_3} шагов...")
+    env_balance = Real2SimPendulumEnv(
+        render_mode=None,
+        episode_max_steps=3000,
+        init_pole_offset=0.25,
+        init_pole_position="up",
+        balance_reward=True,
+        terminate_cart_distance=0.45,
+        terminated_penalty=-10000.0,
+    )
+    model.set_env(env_balance)
+    try:
+        model.learn(
+            total_timesteps=ROUND_3,
+            callback=make_eval_callback(env_balance),
+            progress_bar=True,
+        )
     except KeyboardInterrupt:
         model.save(os.path.join(log_dir, "interrupted_model"))
         return
