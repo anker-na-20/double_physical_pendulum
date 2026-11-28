@@ -36,6 +36,7 @@ class Real2SimPendulumEnv(gym.Env):
                  terminate_cart_distance=None,
                  cart_safe_margin=0.05,
                  init_pole_position="down",
+                 init_pole_up_probability=0.75,
                  balance_reward=False,
                  terminated_penalty=-10000.0):
         super().__init__()
@@ -84,7 +85,13 @@ class Real2SimPendulumEnv(gym.Env):
         self._elapsed_steps = 0
         self.init_pole_offset = init_pole_offset
         self.init_pole_position = init_pole_position
+        self.init_pole_up_probability = float(init_pole_up_probability)
+        if not 0.0 <= self.init_pole_up_probability <= 1.0:
+            raise ValueError("init_pole_up_probability must be between 0 and 1")
+        if self.init_pole_position not in ("down", "up", "mixed"):
+            raise ValueError("init_pole_position must be 'down', 'up', or 'mixed'")
         self.balance_reward = balance_reward
+        self._previous_cos_theta = -1.0
         self.viewer = None
 
     # ------------------------------------------------------------------
@@ -155,22 +162,33 @@ class Real2SimPendulumEnv(gym.Env):
         )
         r_danger = -1000.0 if abs(normalized_cart_pos) >= 0.90 else 0.0
         r_control = -0.02 * float(np.square(applied)[0])
+        r_progress = 4.0 * (cos_theta - self._previous_cos_theta)
+        self._previous_cos_theta = cos_theta
 
         if self.balance_reward:
             angle_error = float(abs(np.arctan2(sin_theta, cos_theta)))
-            r_pose = -10.0 * angle_error * angle_error
-            r_upright_bonus = 8.0 if angle_error < 0.08 else (
-                4.0 if angle_error < 0.20 else 0.0
+            balance_weight = float(np.clip(
+                (cos_theta - np.cos(0.7)) / (1.0 - np.cos(0.7)),
+                0.0,
+                1.0,
+            ))
+            r_pose = 3.0 * cos_theta - 8.0 * balance_weight * angle_error * angle_error
+            r_upright_bonus = 6.0 if angle_error < 0.12 else (
+                2.0 if angle_error < 0.30 else 0.0
             )
-            r_velocity = -0.30 * theta_dot * theta_dot - 0.10 * cart_vel * cart_vel
+            r_velocity = (
+                -0.30 * balance_weight * theta_dot * theta_dot
+                -0.10 * balance_weight * cart_vel * cart_vel
+                -0.01 * cart_vel * cart_vel
+            )
             r_bounds = -1.5 * normalized_cart_pos * normalized_cart_pos
-            r_hold = 2.0 if (
+            r_hold = 3.0 if (
                 angle_error < 0.08
-                and abs(theta_dot) < 1.0
+                and abs(theta_dot) < 0.8
                 and abs(cart_vel) < 0.5
             ) else 0.0
             reward = float(
-                r_pose + r_upright_bonus + r_hold + r_velocity
+                r_pose + r_progress + r_upright_bonus + r_hold + r_velocity
                 + r_bounds + r_control + r_edge + r_danger
             )
         else:
@@ -178,11 +196,10 @@ class Real2SimPendulumEnv(gym.Env):
             r_upright_bonus = 1.5 if cos_theta > 0.95 else (
                 0.5 if cos_theta > 0.8 else 0.0
             )
-            r_swing = 0.10 * abs(theta_dot) * max(0.0, 1.0 - abs(sin_theta))
-            r_velocity = -0.02 * float(theta_dot * theta_dot + cart_vel * cart_vel)
+            r_velocity = -0.002 * float(theta_dot * theta_dot) - 0.01 * cart_vel * cart_vel
             r_bounds = -0.5 * float(normalized_cart_pos * normalized_cart_pos)
             reward = float(
-                r_pose + r_upright_bonus + r_swing + r_control
+                r_pose + r_progress + r_upright_bonus + r_control
                 + r_velocity + r_bounds + r_edge + r_danger
             )
 
@@ -208,6 +225,16 @@ class Real2SimPendulumEnv(gym.Env):
         # 1. Задаём начальные ПОЗИЦИИ и, для balance-stage, старт около вершины.
         offset = options.get("init_pole_offset", self.init_pole_offset) if options else self.init_pole_offset
         init_position = options.get("init_pole_position", self.init_pole_position) if options else self.init_pole_position
+        if init_position == "mixed":
+            up_probability = options.get(
+                "init_pole_up_probability",
+                self.init_pole_up_probability,
+            ) if options else self.init_pole_up_probability
+            if not 0.0 <= up_probability <= 1.0:
+                raise ValueError("init_pole_up_probability must be between 0 and 1")
+            init_position = (
+                "up" if self.np_random.random() < up_probability else "down"
+            )
         if init_position == "up":
             self.data.qpos[0] = float(self.np_random.uniform(-0.05, 0.05))
             self.data.qpos[1] = float(self.np_random.uniform(-offset, offset))
@@ -218,6 +245,7 @@ class Real2SimPendulumEnv(gym.Env):
         # 2. ЖЕСТКО ОБНУЛЯЕМ ВСЕ СКОРОСТИ И ИМПУЛЬСЫ (qvel)
         self.data.qvel[:] = 0.0
         self.data.ctrl[0] = 0.0
+        self._previous_cos_theta = float(np.cos(self.data.qpos[1]))
 
         # Синхронизируем изменённые координаты и скорости с физическим движком
         mujoco.mj_forward(self.model, self.data)
@@ -236,6 +264,7 @@ class Real2SimPendulumEnv(gym.Env):
         self.data.qpos[1] = np.pi
         self.data.qvel[:] = 0.0
         self.data.ctrl[0] = 0.0
+        self._previous_cos_theta = -1.0
         mujoco.mj_forward(self.model, self.data)
         self.action_buffer = []
         obs = self._get_obs()
